@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Ubuntu DHCP & DORA Monitor</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; }
+    .container { max-width: 1050px; margin: 0 auto; }
+    h1 { font-size: 1.5rem; margin-bottom: 16px; color: #f8fafc; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 16px; margin-bottom: 24px; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 16px; }
+    .label { font-size: 0.8rem; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.05em; }
+    .value { font-size: 1.35rem; font-weight: 700; margin-top: 6px; }
+    .up { color: #4ade80; } .down { color: #f87171; }
+    .panel { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 18px; margin-bottom: 24px; }
+    h2 { font-size: 1.05rem; margin: 0 0 12px 0; color: #cbd5e1; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #334155; }
+    th { color: #94a3b8; font-weight: 600; }
+    .log-box { background: #020617; border-radius: 8px; padding: 12px; font-family: ui-monospace, monospace; font-size: 0.82rem; max-height: 280px; overflow-y: auto; line-height: 1.5; color: #38bdf8; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Ubuntu Server DHCP &amp; Real-Time DORA Monitor</h1>
+    <div class="cards">
+      <div class="card"><div class="label">dnsmasq Service</div><div class="value" id="svc">Loading...</div></div>
+      <div class="card"><div class="label">Active Leases</div><div class="value" id="count">0 / 51</div></div>
+      <div class="card"><div class="label">Subnet &amp; Gateway</div><div class="value">192.168.50.1/24</div></div>
+      <div class="card"><div class="label">DHCP Pool</div><div class="value" style="font-size:1.05rem;">.100 – .150 (1h)</div></div>
+    </div>
+    <div class="panel">
+      <h2>Active DHCP Leases (/var/lib/misc/dnsmasq.leases)</h2>
+      <table>
+        <thead><tr><th>Hostname</th><th>IPv4 Address</th><th>MAC Address</th><th>Lease Expires</th></tr></thead>
+        <tbody id="leases-body"><tr><td colspan="4">Loading leases...</td></tr></tbody>
+      </table>
+    </div>
+    <div class="panel">
+      <h2>Live DORA Packet Log (/var/log/dnsmasq.log)</h2>
+      <div class="log-box" id="logs">Waiting for DHCP events...</div>
+    </div>
+  </div>
+  <script>
+    async function refresh() {
+      const res = await fetch("/api/status");
+      const data = await res.json();
+      const svc = document.getElementById("svc");
+      svc.textContent = data.service_active ? "ACTIVE (UDP 67)" : "INACTIVE";
+      svc.className = "value " + (data.service_active ? "up" : "down");
+      document.getElementById("count").textContent = `${data.active_count} / ${data.pool_total}`;
+      const tbody = document.getElementById("leases-body");
+      tbody.innerHTML = data.leases.length
+        ? data.leases.map(l => `<tr><td>${l.hostname}</td><td><strong>${l.ip}</strong></td><td>${l.mac}</td><td>${l.expires}</td></tr>`).join("")
+        : `<tr><td colspan="4">No active leases found.</td></tr>`;
+      const logBox = document.getElementById("logs");
+      logBox.innerHTML = data.dora_logs.length ? data.dora_logs.join("<br>") : "No DORA log entries yet.";
+    }
+    refresh();
+    setInterval(refresh, 3000);
+  </script>
+</body>
+</html>

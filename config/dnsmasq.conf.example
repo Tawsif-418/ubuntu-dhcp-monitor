@@ -1,0 +1,9 @@
+interface=enp0s8
+bind-interfaces
+port=0
+dhcp-range=192.168.50.100,192.168.50.150,255.255.255.0,1h
+dhcp-option=3,192.168.50.1
+dhcp-option=6,8.8.8.8
+dhcp-authoritative
+log-dhcp
+log-facility=/var/log/dnsmasq.log
