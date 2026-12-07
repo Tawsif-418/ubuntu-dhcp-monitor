@@ -1,4 +1,5 @@
 import datetime
+import os
 import random
 import re
 import subprocess
@@ -85,26 +86,28 @@ def add_client():
     )
     pid_file = f"/run/dhclient-{iface}.pid"
     lease_file = f"/var/lib/dhcp/dhclient-{iface}.leases"
+    conf_file = f"/tmp/dhclient-{iface}.conf"
 
     try:
-        subprocess.run(
-            ["sudo", "/usr/sbin/ip", "link", "add", "link", PARENT_IFACE, "name", iface, "type", "macvlan", "mode", "bridge"],
-            check=True, capture_output=True, text=True
-        )
+        with open(conf_file, "w") as cf:
+            cf.write(f'send host-name "{safe_name}";\n')
+
+        subprocess.run(["sudo", "/usr/sbin/ip", "link", "add", "link", PARENT_IFACE, "name", iface, "type", "macvlan", "mode", "bridge"], check=True, capture_output=True, text=True)
         subprocess.run(["sudo", "/usr/sbin/ip", "link", "set", "dev", iface, "address", mac], check=True, capture_output=True, text=True)
         subprocess.run(["sudo", "/usr/sbin/ip", "link", "set", "dev", iface, "up"], check=True, capture_output=True, text=True)
 
-        dh_cmd = [
-            "sudo", "/usr/sbin/dhclient", "-1", "-v",
-            "-pf", pid_file, "-lf", lease_file,
-            "-H", safe_name, iface
-        ]
-        res = subprocess.run(dh_cmd, capture_output=True, text=True, timeout=12)
+        res = subprocess.run(
+            ["sudo", "/usr/sbin/dhclient", "-1", "-v", "-cf", conf_file, "-pf", pid_file, "-lf", lease_file, iface],
+            capture_output=True, text=True, timeout=12
+        )
         if res.returncode != 0:
             subprocess.run(["sudo", "/usr/sbin/ip", "link", "delete", iface], capture_output=True)
             return jsonify({"ok": False, "error": res.stderr.strip() or "DHCP negotiation timed out"}), 500
 
         return jsonify({"ok": True, "hostname": safe_name, "iface": iface, "mac": mac})
+    except subprocess.CalledProcessError as e:
+        subprocess.run(["sudo", "/usr/sbin/ip", "link", "delete", iface], capture_output=True)
+        return jsonify({"ok": False, "error": e.stderr.strip() or str(e)}), 500
     except Exception as e:
         subprocess.run(["sudo", "/usr/sbin/ip", "link", "delete", iface], capture_output=True)
         return jsonify({"ok": False, "error": str(e)}), 500
@@ -116,9 +119,12 @@ def remove_client():
     if not re.match(r"^vclient-[a-zA-Z0-9_-]+$", iface):
         return jsonify({"ok": False, "error": "Invalid virtual interface"}), 400
     pid_file = f"/run/dhclient-{iface}.pid"
+    conf_file = f"/tmp/dhclient-{iface}.conf"
     subprocess.run(["sudo", "/usr/sbin/dhclient", "-r", "-pf", pid_file, iface], capture_output=True)
     subprocess.run(["sudo", "/usr/bin/pkill", "-f", f"dhclient-{iface}"], capture_output=True)
     subprocess.run(["sudo", "/usr/sbin/ip", "link", "delete", iface], capture_output=True)
+    if os.path.exists(conf_file):
+        os.remove(conf_file)
     return jsonify({"ok": True})
 
 if __name__ == "__main__":
