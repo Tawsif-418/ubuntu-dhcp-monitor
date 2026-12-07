@@ -8,7 +8,6 @@ from flask import Flask, jsonify, render_template, request
 app = Flask(__name__)
 LEASE_FILE = "/var/lib/misc/dnsmasq.leases"
 LOG_FILE = "/var/log/dnsmasq.log"
-PARENT_IFACE = "enp0s8"
 
 def get_service_status():
     res = subprocess.run(["systemctl", "is-active", "dnsmasq"], capture_output=True, text=True)
@@ -18,7 +17,7 @@ def get_virtual_interfaces():
     res = subprocess.run(["ip", "-o", "link", "show"], capture_output=True, text=True)
     vifs = {}
     for line in res.stdout.splitlines():
-        m = re.search(r"\d+:\s+(vclient-[a-zA-Z0-9_-]+)@[^:]+:.*link/ether\s+([0-9a-f:]{17})", line)
+        m = re.search(r"\d+:\s+(vclient-[a-zA-Z0-9_-]+)[@:].*link/ether\s+([0-9a-f:]{17})", line)
         if m:
             vifs[m.group(2).lower()] = m.group(1)
     return vifs
@@ -81,6 +80,7 @@ def add_client():
     safe_name = re.sub(r"[^a-zA-Z0-9-]", "", raw_name) or f"dhcp-client-{random.randint(3, 99)}"
     suffix = f"{random.randint(100, 999)}"
     iface = f"vclient-{suffix}"
+    peer = f"vpeer-{suffix}"
     mac = "02:00:50:{:02x}:{:02x}:{:02x}".format(
         random.randint(0, 255), random.randint(0, 255), random.randint(0, 255)
     )
@@ -92,7 +92,9 @@ def add_client():
         with open(conf_file, "w") as cf:
             cf.write(f'send host-name "{safe_name}";\n')
 
-        subprocess.run(["sudo", "/usr/sbin/ip", "link", "add", "link", PARENT_IFACE, "name", iface, "type", "macvlan", "mode", "bridge"], check=True, capture_output=True, text=True)
+        subprocess.run(["sudo", "/usr/sbin/ip", "link", "add", iface, "type", "veth", "peer", "name", peer], check=True, capture_output=True, text=True)
+        subprocess.run(["sudo", "/usr/sbin/ip", "link", "set", peer, "master", "br-dhcp"], check=True, capture_output=True, text=True)
+        subprocess.run(["sudo", "/usr/sbin/ip", "link", "set", peer, "up"], check=True, capture_output=True, text=True)
         subprocess.run(["sudo", "/usr/sbin/ip", "link", "set", "dev", iface, "address", mac], check=True, capture_output=True, text=True)
         subprocess.run(["sudo", "/usr/sbin/ip", "link", "set", "dev", iface, "up"], check=True, capture_output=True, text=True)
 
