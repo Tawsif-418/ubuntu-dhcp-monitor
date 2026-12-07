@@ -133,7 +133,7 @@
               <td>${l.virtual_iface ? `<span class="badge badge-virt">Virtual (${l.virtual_iface})</span>` : `<span class="badge badge-vm">VM</span>`}</td>
               <td><strong>${l.ip}</strong></td>
               <td>${l.mac}</td>
-              <td><span class="lease-timer" data-exp="${l.expires_ts || 0}">${formatLocalExpiry(l.expires_ts)}</span></td>
+              <td><span class="lease-timer" data-exp="${l.expires_ts || 0}">${formatLocalExpiry(l.expires_ts || 0)}</span></td>
               <td>${l.virtual_iface ? `<button class="btn-danger" onclick="removeClient('${l.virtual_iface}')">Release &amp; Remove</button>` : `-`}</td>
             </tr>`).join("")
           : `<tr><td colspan="6">No active leases found.</td></tr>`;
