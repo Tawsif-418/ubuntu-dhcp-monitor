@@ -40,7 +40,7 @@ CONF
 
 echo "[4/5] Starting and enabling dnsmasq service..."
 sudo touch /var/log/dnsmasq.log
-sudo chmod 644 /var/log/dnsmasq.log
+sudo usermod -aG adm adminn && sudo chmod 644 /var/log/dnsmasq.log
 sudo systemctl enable --now dnsmasq
 sudo systemctl restart dnsmasq
 
