@@ -1,4 +1,5 @@
 import datetime
+import json
 import os
 import random
 import re
@@ -8,6 +9,20 @@ from flask import Flask, jsonify, render_template, request
 app = Flask(__name__)
 LEASE_FILE = "/var/lib/misc/dnsmasq.leases"
 LOG_FILE = "/var/log/dnsmasq.log"
+VCLIENT_META = "/tmp/vclients.json"
+
+def load_vclient_names():
+    try:
+        with open(VCLIENT_META, "r") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def save_vclient_name(mac, hostname):
+    data = load_vclient_names()
+    data[mac.lower()] = hostname
+    with open(VCLIENT_META, "w") as f:
+        json.dump(data, f)
 
 def get_service_status():
     res = subprocess.run(["systemctl", "is-active", "dnsmasq"], capture_output=True, text=True)
@@ -25,6 +40,7 @@ def get_virtual_interfaces():
 def parse_leases():
     leases = []
     vifs = get_virtual_interfaces()
+    names = load_vclient_names()
     try:
         with open(LEASE_FILE, "r") as f:
             for line in f:
@@ -33,11 +49,13 @@ def parse_leases():
                     exp_ts = int(parts[0])
                     mac = parts[1].lower()
                     expires = "Infinite" if exp_ts == 0 else datetime.datetime.fromtimestamp(exp_ts).strftime("%Y-%m-%d %H:%M:%S")
+                    raw_host = parts[3]
+                    hostname = raw_host if raw_host != "*" else names.get(mac, "unknown")
                     leases.append({
                         "expires": expires,
                         "mac": mac,
                         "ip": parts[2],
-                        "hostname": parts[3] if parts[3] != "*" else "unknown",
+                        "hostname": hostname,
                         "client_id": parts[4] if len(parts) > 4 else "-",
                         "virtual_iface": vifs.get(mac, "")
                     })
@@ -90,7 +108,7 @@ def add_client():
 
     try:
         with open(conf_file, "w") as cf:
-            cf.write(f'send host-name "{safe_name}";\n')
+            cf.write(f'option rfc3442-classless-static-routes code 121 = array of unsigned integer 8;\nsend host-name "{safe_name}";\nrequest subnet-mask, broadcast-address, time-offset, routers, domain-name, domain-name-servers, host-name;\n')
 
         subprocess.run(["sudo", "/usr/sbin/ip", "link", "add", iface, "type", "veth", "peer", "name", peer], check=True, capture_output=True, text=True)
         subprocess.run(["sudo", "/usr/sbin/ip", "link", "set", peer, "master", "br-dhcp"], check=True, capture_output=True, text=True)
@@ -106,6 +124,7 @@ def add_client():
             subprocess.run(["sudo", "/usr/sbin/ip", "link", "delete", iface], capture_output=True)
             return jsonify({"ok": False, "error": res.stderr.strip() or "DHCP negotiation timed out"}), 500
 
+        save_vclient_name(mac, safe_name)
         return jsonify({"ok": True, "hostname": safe_name, "iface": iface, "mac": mac})
     except subprocess.CalledProcessError as e:
         subprocess.run(["sudo", "/usr/sbin/ip", "link", "delete", iface], capture_output=True)
