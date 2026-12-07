@@ -11,16 +11,14 @@ LEASE_FILE = "/var/lib/misc/dnsmasq.leases"
 LOG_FILE = "/var/log/dnsmasq.log"
 VCLIENT_META = "/tmp/vclients.json"
 
-def load_vclient_names():
+def load_vclient_meta():
     try:
         with open(VCLIENT_META, "r") as f:
             return json.load(f)
     except Exception:
         return {}
 
-def save_vclient_name(mac, hostname):
-    data = load_vclient_names()
-    data[mac.lower()] = hostname
+def save_vclient_meta(data):
     with open(VCLIENT_META, "w") as f:
         json.dump(data, f)
 
@@ -40,7 +38,7 @@ def get_virtual_interfaces():
 def parse_leases():
     leases = []
     vifs = get_virtual_interfaces()
-    names = load_vclient_names()
+    meta = load_vclient_meta()
     try:
         with open(LEASE_FILE, "r") as f:
             for line in f:
@@ -48,16 +46,24 @@ def parse_leases():
                 if len(parts) >= 4:
                     exp_ts = int(parts[0])
                     mac = parts[1].lower()
+                    info = meta.get(mac, {})
+                    # Backward compatibility if older string format was saved
+                    if isinstance(info, str):
+                        info = {"hostname": info, "iface": ""}
+                    iface = vifs.get(mac) or info.get("iface", "")
+                    # Skip orphaned virtual leases whose veth interface was already removed
+                    if mac.startswith("02:00:50:") and mac not in vifs:
+                        continue
                     expires = "Infinite" if exp_ts == 0 else datetime.datetime.fromtimestamp(exp_ts).strftime("%Y-%m-%d %H:%M:%S")
                     raw_host = parts[3]
-                    hostname = raw_host if raw_host != "*" else names.get(mac, "unknown")
+                    hostname = raw_host if raw_host != "*" else info.get("hostname", "unknown")
                     leases.append({
                         "expires": expires,
                         "mac": mac,
                         "ip": parts[2],
                         "hostname": hostname,
                         "client_id": parts[4] if len(parts) > 4 else "-",
-                        "virtual_iface": vifs.get(mac, "")
+                        "virtual_iface": iface
                     })
     except FileNotFoundError:
         pass
@@ -124,7 +130,9 @@ def add_client():
             subprocess.run(["sudo", "/usr/sbin/ip", "link", "delete", iface], capture_output=True)
             return jsonify({"ok": False, "error": res.stderr.strip() or "DHCP negotiation timed out"}), 500
 
-        save_vclient_name(mac, safe_name)
+        meta = load_vclient_meta()
+        meta[mac.lower()] = {"hostname": safe_name, "iface": iface}
+        save_vclient_meta(meta)
         return jsonify({"ok": True, "hostname": safe_name, "iface": iface, "mac": mac})
     except subprocess.CalledProcessError as e:
         subprocess.run(["sudo", "/usr/sbin/ip", "link", "delete", iface], capture_output=True)
