@@ -59,6 +59,7 @@ def parse_leases():
                     hostname = raw_host if raw_host != "*" else info.get("hostname", "unknown")
                     leases.append({
                         "expires": expires,
+                        "expires_ts": exp_ts,
                         "mac": mac,
                         "ip": parts[2],
                         "hostname": hostname,
