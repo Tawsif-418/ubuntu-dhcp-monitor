@@ -1,43 +1,58 @@
 import datetime
+import random
+import re
 import subprocess
-from flask import Flask, jsonify, render_template
+from flask import Flask, jsonify, render_template, request
 
 app = Flask(__name__)
 LEASE_FILE = "/var/lib/misc/dnsmasq.leases"
 LOG_FILE = "/var/log/dnsmasq.log"
+PARENT_IFACE = "enp0s8"
 
 def get_service_status():
     res = subprocess.run(["systemctl", "is-active", "dnsmasq"], capture_output=True, text=True)
     return res.stdout.strip() == "active"
 
+def get_virtual_interfaces():
+    res = subprocess.run(["ip", "-o", "link", "show"], capture_output=True, text=True)
+    vifs = {}
+    for line in res.stdout.splitlines():
+        m = re.search(r"\d+:\s+(vclient-[a-zA-Z0-9_-]+)@[^:]+:.*link/ether\s+([0-9a-f:]{17})", line)
+        if m:
+            vifs[m.group(2).lower()] = m.group(1)
+    return vifs
+
 def parse_leases():
     leases = []
+    vifs = get_virtual_interfaces()
     try:
         with open(LEASE_FILE, "r") as f:
             for line in f:
                 parts = line.strip().split()
                 if len(parts) >= 4:
                     exp_ts = int(parts[0])
+                    mac = parts[1].lower()
                     expires = "Infinite" if exp_ts == 0 else datetime.datetime.fromtimestamp(exp_ts).strftime("%Y-%m-%d %H:%M:%S")
                     leases.append({
                         "expires": expires,
-                        "mac": parts[1],
+                        "mac": mac,
                         "ip": parts[2],
                         "hostname": parts[3] if parts[3] != "*" else "unknown",
-                        "client_id": parts[4] if len(parts) > 4 else "-"
+                        "client_id": parts[4] if len(parts) > 4 else "-",
+                        "virtual_iface": vifs.get(mac, "")
                     })
     except FileNotFoundError:
         pass
     return leases
 
-def parse_dora_logs(limit=25):
+def parse_dora_logs(limit=30):
     events = []
     try:
         with open(LOG_FILE, "r") as f:
-            for line in f.readlines()[-200:]:
+            for line in f.readlines()[-250:]:
                 if any(tag in line for tag in ("DHCPDISCOVER", "DHCPOFFER", "DHCPREQUEST", "DHCPACK", "DHCPNAK", "DHCPRELEASE")):
                     events.append(line.strip())
-    except FileNotFoundError:
+    except (FileNotFoundError, PermissionError):
         pass
     return events[-limit:][::-1]
 
@@ -57,6 +72,54 @@ def api_status():
         "leases": leases,
         "dora_logs": parse_dora_logs()
     })
+
+@app.route("/api/clients/add", methods=["POST"])
+def add_client():
+    data = request.get_json(silent=True) or {}
+    raw_name = data.get("hostname", "").strip()
+    safe_name = re.sub(r"[^a-zA-Z0-9-]", "", raw_name) or f"dhcp-client-{random.randint(3, 99)}"
+    suffix = f"{random.randint(100, 999)}"
+    iface = f"vclient-{suffix}"
+    mac = "02:00:50:{:02x}:{:02x}:{:02x}".format(
+        random.randint(0, 255), random.randint(0, 255), random.randint(0, 255)
+    )
+    pid_file = f"/run/dhclient-{iface}.pid"
+    lease_file = f"/var/lib/dhcp/dhclient-{iface}.leases"
+
+    try:
+        subprocess.run(
+            ["sudo", "/usr/sbin/ip", "link", "add", "link", PARENT_IFACE, "name", iface, "type", "macvlan", "mode", "bridge"],
+            check=True, capture_output=True, text=True
+        )
+        subprocess.run(["sudo", "/usr/sbin/ip", "link", "set", "dev", iface, "address", mac], check=True, capture_output=True, text=True)
+        subprocess.run(["sudo", "/usr/sbin/ip", "link", "set", "dev", iface, "up"], check=True, capture_output=True, text=True)
+
+        dh_cmd = [
+            "sudo", "/usr/sbin/dhclient", "-1", "-v",
+            "-pf", pid_file, "-lf", lease_file,
+            "-H", safe_name, iface
+        ]
+        res = subprocess.run(dh_cmd, capture_output=True, text=True, timeout=12)
+        if res.returncode != 0:
+            subprocess.run(["sudo", "/usr/sbin/ip", "link", "delete", iface], capture_output=True)
+            return jsonify({"ok": False, "error": res.stderr.strip() or "DHCP negotiation timed out"}), 500
+
+        return jsonify({"ok": True, "hostname": safe_name, "iface": iface, "mac": mac})
+    except Exception as e:
+        subprocess.run(["sudo", "/usr/sbin/ip", "link", "delete", iface], capture_output=True)
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+@app.route("/api/clients/remove", methods=["POST"])
+def remove_client():
+    data = request.get_json(silent=True) or {}
+    iface = data.get("iface", "").strip()
+    if not re.match(r"^vclient-[a-zA-Z0-9_-]+$", iface):
+        return jsonify({"ok": False, "error": "Invalid virtual interface"}), 400
+    pid_file = f"/run/dhclient-{iface}.pid"
+    subprocess.run(["sudo", "/usr/sbin/dhclient", "-r", "-pf", pid_file, iface], capture_output=True)
+    subprocess.run(["sudo", "/usr/bin/pkill", "-f", f"dhclient-{iface}"], capture_output=True)
+    subprocess.run(["sudo", "/usr/sbin/ip", "link", "delete", iface], capture_output=True)
+    return jsonify({"ok": True})
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000)
