@@ -151,7 +151,7 @@ function formatLocalExpiry(expSec) {
   if (!expSec || expSec === 0) return "Infinite";
   const d = new Date(expSec * 1000);
   const pad = n => String(n).padStart(2, "0");
-  const dateStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  const h12 = d.getHours() % 12 || 12; const ampm = d.getHours() >= 12 ? "PM" : "AM"; const dateStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(h12)}:${pad(d.getMinutes())}:${pad(d.getSeconds())} ${ampm}`;
   const diff = Math.max(0, Math.floor(expSec - Date.now() / 1000));
   const mins = Math.floor(diff / 60);
   const secs = diff % 60;

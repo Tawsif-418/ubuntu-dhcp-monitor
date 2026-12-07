@@ -1,0 +1,448 @@
+==========================================
+FILE: setup_dhcp.sh
+==========================================
+#!/usr/bin/env bash
+# ==============================================================================
+# Script Name : setup_dhcp.sh
+# Description : Automates Ubuntu Server static IP (Netplan), dnsmasq DHCPv4
+#               server setup, and the Flask DORA monitoring systemd service.
+# Author      : Tawsif
+# ==============================================================================
+
+set -euo pipefail
+
+INTERFACE="enp0s8"
+SERVER_IP="192.168.50.1/24"
+DHCP_RANGE="192.168.50.100,192.168.50.150,255.255.255.0,1h"
+GATEWAY="192.168.50.1"
+DNS_SERVER="8.8.8.8"
+APP_DIR="/home/adminn/ubuntu-dhcp-monitor"
+
+echo "[1/5] Installing dnsmasq and Python Flask..."
+sudo apt-get update -y
+sudo apt-get install -y dnsmasq python3-flask
+
+echo "[2/5] Configuring static IP ($SERVER_IP) on $INTERFACE via Netplan..."
+sudo netplan set "ethernets.${INTERFACE}.dhcp4=false"
+sudo netplan set "ethernets.${INTERFACE}.addresses=[${SERVER_IP}]"
+sudo netplan apply
+
+echo "[3/5] Writing /etc/dnsmasq.conf..."
+sudo cp -n /etc/dnsmasq.conf /etc/dnsmasq.conf.bak
+sudo tee /etc/dnsmasq.conf > /dev/null <<CONF
+interface=${INTERFACE}
+bind-interfaces
+port=0
+dhcp-range=${DHCP_RANGE}
+dhcp-option=3,${GATEWAY}
+dhcp-option=6,${DNS_SERVER}
+dhcp-authoritative
+log-dhcp
+log-facility=/var/log/dnsmasq.log
+CONF
+
+echo "[4/5] Starting and enabling dnsmasq service..."
+sudo touch /var/log/dnsmasq.log
+sudo usermod -aG adm adminn && sudo chmod 644 /var/log/dnsmasq.log
+sudo systemctl enable --now dnsmasq
+sudo systemctl restart dnsmasq
+
+echo "[5/5] Registering and starting dhcp-monitor Flask service..."
+sudo tee /etc/systemd/system/dhcp-monitor.service > /dev/null <<SERVICE
+[Unit]
+Description=Ubuntu DHCP & DORA Real-Time Web Monitor
+After=network.target dnsmasq.service
+
+[Service]
+User=adminn
+WorkingDirectory=${APP_DIR}
+ExecStart=/usr/bin/python3 ${APP_DIR}/app.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+SERVICE
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now dhcp-monitor
+
+echo "=== Setup Complete ==="
+systemctl is-active dnsmasq dhcp-monitor
+ip -br addr show "${INTERFACE}"
+
+==========================================
+FILE: app.py
+==========================================
+import datetime
+import json
+import os
+import random
+import re
+import subprocess
+from flask import Flask, jsonify, render_template, request
+
+app = Flask(__name__)
+LEASE_FILE = "/var/lib/misc/dnsmasq.leases"
+LOG_FILE = "/var/log/dnsmasq.log"
+VCLIENT_META = "/tmp/vclients.json"
+
+def load_vclient_meta():
+    try:
+        with open(VCLIENT_META, "r") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def save_vclient_meta(data):
+    with open(VCLIENT_META, "w") as f:
+        json.dump(data, f)
+
+def get_service_status():
+    res = subprocess.run(["systemctl", "is-active", "dnsmasq"], capture_output=True, text=True)
+    return res.stdout.strip() == "active"
+
+def get_virtual_interfaces():
+    res = subprocess.run(["ip", "-o", "link", "show"], capture_output=True, text=True)
+    vifs = {}
+    for line in res.stdout.splitlines():
+        m = re.search(r"\d+:\s+(vclient-[a-zA-Z0-9_-]+)[@:].*link/ether\s+([0-9a-f:]{17})", line)
+        if m:
+            vifs[m.group(2).lower()] = m.group(1)
+    return vifs
+
+def parse_leases():
+    leases = []
+    vifs = get_virtual_interfaces()
+    meta = load_vclient_meta()
+    try:
+        with open(LEASE_FILE, "r") as f:
+            for line in f:
+                parts = line.strip().split()
+                if len(parts) >= 4:
+                    exp_ts = int(parts[0])
+                    mac = parts[1].lower()
+                    info = meta.get(mac, {})
+                    # Backward compatibility if older string format was saved
+                    if isinstance(info, str):
+                        info = {"hostname": info, "iface": ""}
+                    iface = vifs.get(mac) or info.get("iface", "")
+                    # Skip orphaned virtual leases whose veth interface was already removed
+                    if mac.startswith("02:00:50:") and mac not in vifs:
+                        continue
+                    expires = "Infinite" if exp_ts == 0 else datetime.datetime.fromtimestamp(exp_ts).strftime("%Y-%m-%d %H:%M:%S")
+                    raw_host = parts[3]
+                    hostname = raw_host if raw_host != "*" else info.get("hostname", "unknown")
+                    leases.append({
+                        "expires": expires,
+                        "expires_ts": exp_ts,
+                        "mac": mac,
+                        "ip": parts[2],
+                        "hostname": hostname,
+                        "client_id": parts[4] if len(parts) > 4 else "-",
+                        "virtual_iface": iface
+                    })
+    except FileNotFoundError:
+        pass
+    return leases
+
+def parse_dora_logs(limit=30):
+    events = []
+    try:
+        with open(LOG_FILE, "r") as f:
+            for line in f.readlines()[-250:]:
+                if any(tag in line for tag in ("DHCPDISCOVER", "DHCPOFFER", "DHCPREQUEST", "DHCPACK", "DHCPNAK", "DHCPRELEASE")):
+                    events.append(line.strip())
+    except (FileNotFoundError, PermissionError):
+        pass
+    return events[-limit:][::-1]
+
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+@app.route("/api/status")
+def api_status():
+    leases = parse_leases()
+    return jsonify({
+        "service_active": get_service_status(),
+        "subnet": "192.168.50.0/24",
+        "pool": "192.168.50.100 - 192.168.50.150",
+        "pool_total": 51,
+        "active_count": len(leases),
+        "leases": leases,
+        "dora_logs": parse_dora_logs()
+    })
+
+@app.route("/api/clients/add", methods=["POST"])
+def add_client():
+    data = request.get_json(silent=True) or {}
+    raw_name = data.get("hostname", "").strip()
+    safe_name = re.sub(r"[^a-zA-Z0-9-]", "", raw_name) or f"dhcp-client-{random.randint(3, 99)}"
+    suffix = f"{random.randint(100, 999)}"
+    iface = f"vclient-{suffix}"
+    peer = f"vpeer-{suffix}"
+    mac = "02:00:50:{:02x}:{:02x}:{:02x}".format(
+        random.randint(0, 255), random.randint(0, 255), random.randint(0, 255)
+    )
+    pid_file = f"/run/dhclient-{iface}.pid"
+    lease_file = f"/var/lib/dhcp/dhclient-{iface}.leases"
+    conf_file = f"/tmp/dhclient-{iface}.conf"
+
+    try:
+        with open(conf_file, "w") as cf:
+            cf.write(f'option rfc3442-classless-static-routes code 121 = array of unsigned integer 8;\nsend host-name "{safe_name}";\nrequest subnet-mask, broadcast-address, time-offset, routers, domain-name, domain-name-servers, host-name;\n')
+
+        subprocess.run(["sudo", "/usr/sbin/ip", "link", "add", iface, "type", "veth", "peer", "name", peer], check=True, capture_output=True, text=True)
+        subprocess.run(["sudo", "/usr/sbin/ip", "link", "set", peer, "master", "br-dhcp"], check=True, capture_output=True, text=True)
+        subprocess.run(["sudo", "/usr/sbin/ip", "link", "set", peer, "up"], check=True, capture_output=True, text=True)
+        subprocess.run(["sudo", "/usr/sbin/ip", "link", "set", "dev", iface, "address", mac], check=True, capture_output=True, text=True)
+        subprocess.run(["sudo", "/usr/sbin/ip", "link", "set", "dev", iface, "up"], check=True, capture_output=True, text=True)
+
+        res = subprocess.run(
+            ["sudo", "/usr/sbin/dhclient", "-1", "-v", "-cf", conf_file, "-pf", pid_file, "-lf", lease_file, iface],
+            capture_output=True, text=True, timeout=12
+        )
+        if res.returncode != 0:
+            subprocess.run(["sudo", "/usr/sbin/ip", "link", "delete", iface], capture_output=True)
+            return jsonify({"ok": False, "error": res.stderr.strip() or "DHCP negotiation timed out"}), 500
+
+        meta = load_vclient_meta()
+        meta[mac.lower()] = {"hostname": safe_name, "iface": iface}
+        save_vclient_meta(meta)
+        return jsonify({"ok": True, "hostname": safe_name, "iface": iface, "mac": mac})
+    except subprocess.CalledProcessError as e:
+        subprocess.run(["sudo", "/usr/sbin/ip", "link", "delete", iface], capture_output=True)
+        return jsonify({"ok": False, "error": e.stderr.strip() or str(e)}), 500
+    except Exception as e:
+        subprocess.run(["sudo", "/usr/sbin/ip", "link", "delete", iface], capture_output=True)
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+@app.route("/api/clients/remove", methods=["POST"])
+def remove_client():
+    data = request.get_json(silent=True) or {}
+    iface = data.get("iface", "").strip()
+    if not re.match(r"^vclient-[a-zA-Z0-9_-]+$", iface):
+        return jsonify({"ok": False, "error": "Invalid virtual interface"}), 400
+    pid_file = f"/run/dhclient-{iface}.pid"
+    conf_file = f"/tmp/dhclient-{iface}.conf"
+    subprocess.run(["sudo", "/usr/sbin/dhclient", "-r", "-pf", pid_file, iface], capture_output=True)
+    subprocess.run(["sudo", "/usr/bin/pkill", "-f", f"dhclient-{iface}"], capture_output=True)
+    subprocess.run(["sudo", "/usr/sbin/ip", "link", "delete", iface], capture_output=True)
+    if os.path.exists(conf_file):
+        os.remove(conf_file)
+    return jsonify({"ok": True})
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000)
+
+==========================================
+FILE: templates/index.html
+==========================================
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Ubuntu DHCP & DORA Monitor</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; }
+    .container { max-width: 1080px; margin: 0 auto; }
+    h1 { font-size: 1.5rem; margin-bottom: 16px; color: #f8fafc; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 16px; margin-bottom: 20px; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 16px; }
+    .label { font-size: 0.8rem; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.05em; }
+    .value { font-size: 1.35rem; font-weight: 700; margin-top: 6px; }
+    .up { color: #4ade80; } .down { color: #f87171; }
+    .panel { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 18px; margin-bottom: 20px; }
+    .panel-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 12px; }
+    h2 { font-size: 1.05rem; margin: 0; color: #cbd5e1; }
+    .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    input[type="text"] { background: #0f172a; border: 1px solid #475569; color: #f8fafc; padding: 8px 12px; border-radius: 6px; font-size: 0.88rem; }
+    button { background: #2563eb; color: #fff; border: none; padding: 8px 14px; border-radius: 6px; font-weight: 600; font-size: 0.88rem; cursor: pointer; }
+    button:hover { background: #1d4ed8; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-danger { background: #dc2626; padding: 4px 10px; font-size: 0.78rem; }
+    .btn-danger:hover { background: #b91c1c; }
+    .badge { display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 0.72rem; font-weight: 700; }
+    .badge-vm { background: #334155; color: #cbd5e1; }
+    .badge-virt { background: #1e3a8a; color: #93c5fd; }
+    .status-msg { font-size: 0.85rem; color: #38bdf8; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #334155; }
+    th { color: #94a3b8; font-weight: 600; }
+    .log-box { background: #020617; border-radius: 8px; padding: 12px; font-family: ui-monospace, monospace; font-size: 0.82rem; max-height: 290px; overflow-y: auto; line-height: 1.6; color: #cbd5e1; }
+    .d-discover { color: #38bdf8; font-weight: 700; }
+    .d-offer { color: #facc15; font-weight: 700; }
+    .d-request { color: #c084fc; font-weight: 700; }
+    .d-ack { color: #4ade80; font-weight: 700; }
+    .d-nak { color: #f87171; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Ubuntu Server DHCP &amp; Real-Time DORA Monitor</h1>
+    <div class="cards">
+      <div class="card"><div class="label">dnsmasq Service</div><div class="value" id="svc">Loading...</div></div>
+      <div class="card"><div class="label">Active Leases</div><div class="value" id="count">0 / 51</div></div>
+      <div class="card"><div class="label">Subnet &amp; Gateway</div><div class="value">192.168.50.1/24</div></div>
+      <div class="card"><div class="label">DHCP Pool</div><div class="value" style="font-size:1.05rem;">.100 – .150 (1h)</div></div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-header">
+        <h2>Active DHCP Leases (/var/lib/misc/dnsmasq.leases)</h2>
+        <div class="controls">
+          <input type="text" id="new-hostname" placeholder="e.g. dhcp-client-3" />
+          <button id="add-btn" onclick="addClient()">+ Add DHCP Client</button>
+        </div>
+      </div>
+      <div id="action-status" class="status-msg" style="margin-bottom:8px;"></div>
+      <table>
+        <thead><tr><th>Hostname</th><th>Type</th><th>IPv4 Address</th><th>MAC Address</th><th>Lease Expires</th><th>Action</th></tr></thead>
+        <tbody id="leases-body"><tr><td colspan="6">Loading leases...</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="panel">
+      <h2>Live DORA Packet Log (/var/log/dnsmasq.log)</h2>
+      <div class="log-box" id="logs">Waiting for DHCP events...</div>
+    </div>
+  </div>
+
+  <script>
+    function colorizeDora(line) {
+      return line
+        .replace(/DHCPDISCOVER/g, '<span class="d-discover">DHCPDISCOVER</span>')
+        .replace(/DHCPOFFER/g, '<span class="d-offer">DHCPOFFER</span>')
+        .replace(/DHCPREQUEST/g, '<span class="d-request">DHCPREQUEST</span>')
+        .replace(/DHCPACK/g, '<span class="d-ack">DHCPACK</span>')
+        .replace(/DHCP(NAK|RELEASE)/g, '<span class="d-nak">DHCP$1</span>');
+    }
+
+    async function addClient() {
+      const btn = document.getElementById("add-btn");
+      const input = document.getElementById("new-hostname");
+      const status = document.getElementById("action-status");
+      btn.disabled = true;
+      status.textContent = "Spawning virtual NIC and running DORA handshake...";
+      try {
+        const res = await fetch("/api/clients/add", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ hostname: input.value })
+        });
+        const data = await res.json();
+        if (data.ok) {
+          status.textContent = `Client '${data.hostname}' (${data.mac}) acquired a lease!`;
+          input.value = "";
+          await refresh();
+        } else {
+          status.textContent = "Error: " + (data.error || "Failed to add client");
+        }
+      } catch (err) {
+        status.textContent = "Request failed: " + err;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function removeClient(iface) {
+      const status = document.getElementById("action-status");
+      status.textContent = `Releasing lease and removing ${iface}...`;
+      await fetch("/api/clients/remove", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ iface })
+      });
+      status.textContent = `Removed ${iface}.`;
+      await refresh();
+    }
+
+    async function refresh() {
+      try {
+        const res = await fetch("/api/status");
+        const data = await res.json();
+        const svc = document.getElementById("svc");
+        svc.textContent = data.service_active ? "ACTIVE (UDP 67)" : "INACTIVE";
+        svc.className = "value " + (data.service_active ? "up" : "down");
+        document.getElementById("count").textContent = `${data.active_count} / ${data.pool_total}`;
+        const tbody = document.getElementById("leases-body");
+        tbody.innerHTML = data.leases.length
+          ? data.leases.map(l => `<tr>
+              <td>${l.hostname}</td>
+              <td>${l.virtual_iface ? `<span class="badge badge-virt">Virtual (${l.virtual_iface})</span>` : `<span class="badge badge-vm">VM</span>`}</td>
+              <td><strong>${l.ip}</strong></td>
+              <td>${l.mac}</td>
+              <td><span class="lease-timer" data-exp="${l.expires_ts || 0}">${formatLocalExpiry(l.expires_ts || 0)}</span></td>
+              <td>${l.virtual_iface ? `<button class="btn-danger" onclick="removeClient('${l.virtual_iface}')">Release &amp; Remove</button>` : `-`}</td>
+            </tr>`).join("")
+          : `<tr><td colspan="6">No active leases found.</td></tr>`;
+        const logBox = document.getElementById("logs");
+        logBox.innerHTML = data.dora_logs.length ? data.dora_logs.map(colorizeDora).join("<br>") : "No DORA log entries yet.";
+      } catch (e) {}
+    }
+
+    refresh();
+    setInterval(refresh, 3000);
+  </script>
+
+<script>
+function formatLocalExpiry(expSec) {
+  if (!expSec || expSec === 0) return "Infinite";
+  const d = new Date(expSec * 1000);
+  const pad = n => String(n).padStart(2, "0");
+  const h12 = d.getHours() % 12 || 12; const ampm = d.getHours() >= 12 ? "PM" : "AM"; const dateStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(h12)}:${pad(d.getMinutes())}:${pad(d.getSeconds())} ${ampm}`;
+  const diff = Math.max(0, Math.floor(expSec - Date.now() / 1000));
+  const mins = Math.floor(diff / 60);
+  const secs = diff % 60;
+  const countdown = diff > 0 ? `${mins}m ${pad(secs)}s` : "Expired";
+  return `${dateStr} <span style="color:#38bdf8;font-size:0.85em;">(${countdown})</span>`;
+}
+
+function tickLeaseTimers() {
+  document.querySelectorAll(".lease-timer").forEach(el => {
+    const exp = Number(el.dataset.exp);
+    el.innerHTML = formatLocalExpiry(exp);
+  });
+}
+setInterval(tickLeaseTimers, 1000);
+</script>
+</body>
+</html>
+
+==========================================
+FILE: /etc/dnsmasq.conf
+==========================================
+interface=br-dhcp
+bind-interfaces
+port=0
+dhcp-range=192.168.50.100,192.168.50.150,255.255.255.0,1h
+dhcp-option=3,192.168.50.1
+dhcp-option=6,8.8.8.8
+dhcp-authoritative
+log-dhcp
+log-facility=/var/log/dnsmasq.log
+
+==========================================
+FILE: /etc/systemd/system/dhcp-monitor.service
+==========================================
+[Unit]
+Description=Ubuntu DHCP & DORA Real-Time Web Monitor
+After=network.target dnsmasq.service
+
+[Service]
+User=adminn
+WorkingDirectory=/home/adminn/ubuntu-dhcp-monitor
+ExecStart=/usr/bin/python3 /home/adminn/ubuntu-dhcp-monitor/app.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+
+==========================================
+FILE: /etc/sudoers.d/dhcp-monitor
+==========================================
+adminn ALL=(root) NOPASSWD: /usr/sbin/ip, /usr/sbin/dhclient, /usr/bin/pkill
+
